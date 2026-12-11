@@ -183,6 +183,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 OvernightStart = DateTime.Parse("18:00", CultureInfo.InvariantCulture);
                 CashStart = DateTime.Parse("09:30", CultureInfo.InvariantCulture);
                 CashEnd = DateTime.Parse("17:00", CultureInfo.InvariantCulture);
+                SkipWeekends = true;
 
                 // Lines
                 DayHighShow = true; DayHighStroke = new Stroke(MakeBrush("#FF1E90FF"), DashStyleHelper.Solid, 2); DayHighLength = 0; DayHighMarker = true; DayHighLabel = "Day High";
@@ -342,6 +343,11 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
             // the trading day is named after the date of its cash session (Sunday 18:00 NY -> Monday)
             DateTime tradeDate = (day + onStartTod + cashStartOff).Date;
+
+            // Weekend prints (settlement / pre-open ticks on Saturday or Sunday before the 18:00 open) would
+            // otherwise open a fake one-price "Saturday"/"Sunday" day that replaces Friday as the previous day.
+            if (SkipWeekends && (tradeDate.DayOfWeek == DayOfWeek.Saturday || tradeDate.DayOfWeek == DayOfWeek.Sunday))
+                return false;
 
             if (tradeDate > curDay)
                 RollDay(tradeDate);
@@ -1131,6 +1137,10 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         [Display(Name = "Cash End", Order = 3, GroupName = "Sessions",
             Description = "End of the cash session and of the trading day (in the Session Time Zone).")]
         public DateTime CashEnd { get; set; }
+
+        [Display(Name = "Skip Weekend Data", Order = 4, GroupName = "Sessions",
+            Description = "Ignore stray prints that fall on a Saturday or Sunday trading day (before the Sunday 18:00 New York open), so Friday stays the previous day on Monday. Turn off only for instruments that really trade on weekends.")]
+        public bool SkipWeekends { get; set; }
 
         // ===== Day High =====
         [Display(Name = "Show", Order = 0, GroupName = "Day High")]

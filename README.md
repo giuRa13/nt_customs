@@ -6,12 +6,16 @@ See bid/ask volume and even each contract as it executes in real time, along wit
 ## Contents
 
 - [Tape Bubbles Addon](#tape-bubbles-addon)
+- [Time And Sales Multi](#time-and-sales-multi)
 - [Delta Map](#delta-map)
 - [Leg Volume Profile](#leg-volume-profile)
 - [Speed of Tape](#speed-of-tape)
 - [Speed of Tape Addon](#speed-of-tape-addon)
-- [Important Levels](#important-levels)
 - [Custom Volume Profile (drawing tool)](#custom-volume-profile-drawing-tool)
+- [Session TPO](#session-tpo)
+- [Trade Clusters](#trade-clusters)
+- [Bar Statistics](#bar-statistics)
+- [Important Levels](#important-levels)
 - [Bar Timer Panel](#bar-timer-panel)
 
 ---
@@ -19,6 +23,12 @@ See bid/ask volume and even each contract as it executes in real time, along wit
 ## Tape Bubbles Addon
 
 ![Tape Bubbles Addon](screenshots/tape_bubbles_addon.png)
+
+---
+
+## Time And Sales Multi
+
+![Time And Sales Multi](screenshots/time_and_sales_multi.png)
 
 ---
 
@@ -46,16 +56,34 @@ See bid/ask volume and even each contract as it executes in real time, along wit
 
 ---
 
-## Important Levels
-
-![Important Levels](screenshots/important_levels.png)
-
----
-
 ## Custom Volume Profile (drawing tool)
 
 ![Custom Volume Profile](screenshots/vp_default.png)
 ![Custom Volume Profile](screenshots/vp_delta_left.png)
+
+---
+
+## Session TPO
+
+![Session TPO](screenshots/session_tpo.png)
+
+---
+
+## Trade Clusters
+
+![Trade Clusters](screenshots/trade_clusters.png)
+
+---
+
+## Bar Statistics
+
+![Bar Statistics](screenshots/bar_statistics.png)
+
+---
+
+## Important Levels
+
+![Important Levels](screenshots/important_levels.png)
 
 ---
 
@@ -64,6 +92,7 @@ See bid/ask volume and even each contract as it executes in real time, along wit
 ![Bar Timer Panel](screenshots/bar_timer_panel.png)
 
 ---
+
 
 ## Installation
 
