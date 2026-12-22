@@ -45,6 +45,13 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         Histogram = 2   // one bar per row (fastest, best for many days)
     }
 
+    public enum TpoDeltaMode
+    {
+        Blocks = 0,         // equal-width blocks colored by delta
+        VolumeProfile = 1,  // bar length = volume, color = delta, with value area lines
+        DeltaProfile = 2    // bar length = |delta|, color = delta
+    }
+
     // Raw data of one session (written by OnBarUpdate)
     internal class TpoSessionData
     {
@@ -150,6 +157,11 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             public Dictionary<long, long> Rows = new Dictionary<long, long>();   // delta per row
             public Dictionary<long, long> Vol = new Dictionary<long, long>();    // volume per row
             public long PocRow = long.MinValue;                                  // row with the most volume
+            public long MaxVol;                                                  // volume of the POC row
+            public long Total;                                                   // total delta of the period
+            public long TotalVol;                                                // total volume of the period
+            public long MaxAbsDelta;                                             // largest |delta| of the period
+            public long VaLoRow = long.MinValue, VaHiRow = long.MinValue;        // value area (volume) of the period
         }
 
         private readonly object deltaSync = new object();
@@ -169,6 +181,8 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private List<DeltaColumn> deltaCols;
         private long deltaColsMaxAbs;
         private int deltaColsMaxLen;     // characters of the longest delta number
+        private int deltaColsMaxLenShort; // same, in short form (-12.3K)
+        private int deltaRthFirstPeriod = -1;
         private int deltaColsVersion = -1, deltaColsG = -1;
         private bool deltaColsFull;
         private DateTime deltaColsSegStart;
@@ -204,8 +218,8 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private SolidColorBrush deltaPosDx, deltaNegDx, deltaNeutralDx, deltaTextDx;
         private Color4 deltaPosColor, deltaNegColor;
         private WpfBrush srcDeltaPos, srcDeltaNeg;
-        private TextFormat deltaTextFormat, deltaHeaderFormat;
-        private int deltaFont = -1, deltaHeaderFont = -1;
+        private TextFormat deltaTextFormat, deltaHeaderFormat, deltaTotalFormat;
+        private int deltaFont = -1, deltaHeaderFont = -1, deltaTotalFont = -1;
         private WpfBrush srcCompProfile, srcCompVa, srcCompPoc;
         private readonly bool[] blockTextDark = new bool[6];   // RTH profile/VA/POC, ETH profile/VA/POC: dark text?
         private WpfBrush srcProfile, srcVa, srcPoc, srcOpen, srcEthProfile, srcEthVa, srcEthPoc;
@@ -240,7 +254,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
                 // Display
                 DisplayMode = TpoDisplayMode.Letters;
-                ProfileWidthPercent = 70;
+                ProfileWidthPercent = 80;
                 LetterFontMin = 7;
                 LetterFontMax = 14;
 
@@ -295,6 +309,12 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 DeltaFullSession = true;
                 DeltaColumnWidthPercent = 100;
                 DeltaColumnGapPx = 2;
+                DeltaMode = TpoDeltaMode.Blocks;
+                ShowDeltaVaLines = true;
+                DeltaVaStroke = new Stroke(MakeBrush("#FFCACACA"), DashStyleHelper.Dash, 1);
+                ShowDeltaTotal = true;
+                ShowDeltaTotalVolume = true;
+                DeltaProfileWidthPercent = 180;
                 ShowDeltaPoc = true;
                 DeltaPocStroke = new Stroke(MakeBrush("#FFFFD600"), DashStyleHelper.Solid, 1);
                 DeltaOffsetPx = 10;
@@ -892,12 +912,23 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
             lock (sync)
             {
-                Build(pr, arr, a, b, g, true);
+                Build(pr, arr, a, b, g, true, true);
             }
             return pr;
         }
 
-        private void Build(TpoProfile pr, TpoSessionData[] arr, int a, int b, int g, bool allowIb)
+        // First TPO period (index from the session start) that begins at or after the RTH open.
+        // int.MaxValue when the session has no RTH open inside it (e.g. an RTH-only trading hours template).
+        private int RthFirstPeriod(TpoSessionData s)
+        {
+            int mins = MinutesToRthOpen(s.Begin);
+            if (s.End != DateTime.MinValue && s.Begin.AddMinutes(mins) >= s.End) return int.MaxValue;
+            return (int)Math.Ceiling(mins / (double)effPeriod);
+        }
+
+        // resetAtRth: letters restart at A at the RTH open (full and merged profiles). The split
+        // RTH / ETH segments are already built from their own start, so they pass false.
+        private void Build(TpoProfile pr, TpoSessionData[] arr, int a, int b, int g, bool allowIb, bool resetAtRth = false)
         {
             pr.NRows = 0;
             pr.MaxCount = 0;
@@ -941,12 +972,14 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             for (int j = a; j <= b; j++)
             {
                 TpoSessionData s = arr[j];
+                int rthP = resetAtRth ? RthFirstPeriod(s) : int.MaxValue;
                 for (int p = 0; p < s.PerHi.Count; p++)
                 {
                     if (s.PerHi[p] < s.PerLo[p]) continue;
+                    int letter = p >= rthP ? p - rthP : p;     // ETH from A, RTH again from A
                     int r0 = (int)(FloorDiv(s.PerLo[p], g) - rLo);
                     int r1 = (int)(FloorDiv(s.PerHi[p], g) - rLo);
-                    for (int r = r0; r <= r1; r++) cells[offsets[r] + fill[r]++] = p;
+                    for (int r = r0; r <= r1; r++) cells[offsets[r] + fill[r]++] = letter;
                 }
             }
 
@@ -1113,11 +1146,12 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     arr[a].Begin, g, rowPx, panelTop, panelBottom, from, lastChartBar, frameHits);
             }
 
-            if (ShowDeltaColumns)
-                RenderDeltaColumns(chartControl, chartScale, g, rowPx, panelTop, panelBottom, lastChartBar);
-
             if (ShowComposite)
                 RenderComposite(chartScale, arr, panelTop, panelBottom);
+
+            // drawn last: always on top of the session profiles and of the composite
+            if (ShowDeltaColumns)
+                RenderDeltaColumns(chartControl, chartScale, g, rowPx, panelTop, panelBottom, lastChartBar);
 
             hits = frameHits;
         }
@@ -1134,7 +1168,9 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 // which part of the session: full, or only the current part (ETH before the RTH open, RTH after)
                 int lastMinute = int.MinValue;
                 foreach (int mi in deltaByMinute.Keys) if (mi > lastMinute) lastMinute = mi;
-                DateTime rthOpen = deltaBegin.AddMinutes(MinutesToRthOpen(deltaBegin));
+                int minsToOpen = MinutesToRthOpen(deltaBegin);
+                DateTime rthOpen = deltaBegin.AddMinutes(minsToOpen);
+                deltaRthFirstPeriod = rthOpen < deltaEnd ? (int)Math.Ceiling(minsToOpen / (double)effPeriod) : -1;
                 DateTime lastTime = deltaBegin.AddMinutes(lastMinute);
 
                 DateTime segStart = deltaBegin, segEnd = DateTime.MaxValue;
@@ -1149,7 +1185,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 {
                     var cols = new Dictionary<int, DeltaColumn>();
                     long maxAbs = 0;
-                    int maxLen = 1;
+                    int maxLen = 1, maxLenShort = 1;
 
                     foreach (var km in deltaByMinute)
                     {
@@ -1185,9 +1221,12 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     {
                         foreach (long v in col.Rows.Values)
                         {
+                            col.Total += v;
                             if (Math.Abs(v) > maxAbs) maxAbs = Math.Abs(v);
                             int len = v.ToString(CultureInfo.InvariantCulture).Length;
                             if (len > maxLen) maxLen = len;
+                            int lenS = ShortNumber(v).Length;
+                            if (lenS > maxLenShort) maxLenShort = lenS;
                         }
 
                         // period POC = row with the most volume (ties: closest to the middle of the column)
@@ -1199,11 +1238,16 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                                 best = kv.Value;
                                 col.PocRow = kv.Key;
                             }
+                        col.MaxVol = Math.Max(0, best);
+                        foreach (long tv in col.Vol.Values) col.TotalVol += tv;
+                        foreach (long dv in col.Rows.Values) if (Math.Abs(dv) > col.MaxAbsDelta) col.MaxAbsDelta = Math.Abs(dv);
+                        ComputeColumnVa(col);
                     }
 
                     deltaCols = list;
                     deltaColsMaxAbs = maxAbs;
                     deltaColsMaxLen = maxLen;
+                    deltaColsMaxLenShort = maxLenShort;
                     deltaColsVersion = deltaVersion;
                     deltaColsG = g;
                     deltaColsFull = DeltaFullSession;
@@ -1221,15 +1265,24 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             // column width = Column Width % of one TPO period (scales with zoom); the gap is added
             // BETWEEN columns, so changing it never changes the column width
             float periodPx = (effPeriod / (float)barMinutes) * barDist;
-            float colW = Math.Max(1f, periodPx * (DeltaColumnWidthPercent / 100f));
+            TpoDeltaMode dmode = DeltaMode;
+            bool profileMode = dmode != TpoDeltaMode.Blocks;
+            // Column Width works in both modes; in Profile Mode it never goes below Profile Mode Min Width
+            int widthPct = profileMode ? Math.Max(DeltaColumnWidthPercent, DeltaProfileWidthPercent) : DeltaColumnWidthPercent;
+            float colW = Math.Max(1f, periodPx * (widthPct / 100f));
             float step = colW + DeltaColumnGapPx;
             float gapY = rowPx >= 4f ? 1f : 0f;
             int firstP = columns[0].Period;
             double maxAbsDelta = Math.Max(1, deltaColsMaxAbs);
 
-            // numbers: all or none. Shown only when the LONGEST delta of the columns fits in a block.
+            // numbers: all or none, all in the same form. Full numbers when the LONGEST one fits in a block,
+            // otherwise short form (-12345 -> -12.3K) when the longest short one fits, otherwise none.
             int font = (int)Math.Min(12, Math.Floor(rowPx * 0.55f));
-            bool numbers = font >= 7 && rowPx >= 11f && deltaColsMaxLen * font * 0.62f <= colW - 2f;
+            bool rowsOk = font >= 7 && rowPx >= 11f;
+            bool fullFits = deltaColsMaxLen * font * 0.62f <= colW - 2f;
+            bool shortFits = deltaColsMaxLenShort * font * 0.62f <= colW - 2f;
+            bool numbers = rowsOk && (fullFits || shortFits);
+            bool shortNumbers = numbers && !fullFits;
             if (numbers) EnsureDeltaTextFormat(font);
 
             foreach (DeltaColumn col in columns)
@@ -1249,6 +1302,21 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     long d;
                     col.Rows.TryGetValue(row, out d);
 
+                    // Volume Profile: length = volume / period POC volume. Delta Profile: length = |delta| / period max |delta|.
+                    // In both, the color is the delta (green / red, stronger = bigger delta).
+                    float bw = colW;
+                    if (dmode == TpoDeltaMode.VolumeProfile)
+                    {
+                        long v;
+                        if (!col.Vol.TryGetValue(row, out v) || v <= 0 || col.MaxVol <= 0) continue;
+                        bw = Math.Max(1f, colW * (v / (float)col.MaxVol));
+                    }
+                    else if (dmode == TpoDeltaMode.DeltaProfile)
+                    {
+                        if (!col.Vol.ContainsKey(row)) continue;
+                        bw = col.MaxAbsDelta > 0 ? Math.Max(1f, colW * (Math.Abs(d) / (float)col.MaxAbsDelta)) : 1f;
+                    }
+
                     SolidColorBrush br;
                     if (d == 0) br = deltaNeutralDx;
                     else
@@ -1258,17 +1326,63 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                         br = d > 0 ? deltaPosDx : deltaNegDx;
                         br.Color = new Color4(c.Red, c.Green, c.Blue, a);
                     }
-                    RenderTarget.FillRectangle(new RectangleF(x, top, colW, h), br);
+                    RenderTarget.FillRectangle(new RectangleF(x, top, bw, h), br);
 
                     if (ShowDeltaPoc && row == col.PocRow && DeltaPocStroke != null && DeltaPocStroke.BrushDX != null)
                     {
-                        float bw = DeltaPocStroke.Width;
-                        RenderTarget.DrawRectangle(new RectangleF(x + bw * 0.5f, top + bw * 0.5f, colW - bw, h - bw),
-                            DeltaPocStroke.BrushDX, bw, DeltaPocStroke.StrokeStyle);
+                        float sw = DeltaPocStroke.Width;
+                        RenderTarget.DrawRectangle(new RectangleF(x + sw * 0.5f, top + sw * 0.5f, bw - sw, h - sw),
+                            DeltaPocStroke.BrushDX, sw, DeltaPocStroke.StrokeStyle);
                     }
 
                     if (numbers && col.Rows.ContainsKey(row) && deltaTextFormat != null)
-                        RenderTarget.DrawText(d.ToString(CultureInfo.InvariantCulture), deltaTextFormat, new RectangleF(x, top, colW, h), deltaTextDx);
+                        RenderTarget.DrawText(shortNumbers ? ShortNumber(d) : d.ToString(CultureInfo.InvariantCulture),
+                            deltaTextFormat, new RectangleF(x, top, colW, h), deltaTextDx);
+                }
+
+                // value area lines of the period (Volume Profile mode)
+                if (dmode == TpoDeltaMode.VolumeProfile && ShowDeltaVaLines && col.VaHiRow != long.MinValue
+                    && DeltaVaStroke != null && DeltaVaStroke.BrushDX != null)
+                {
+                    float yVah = cs.GetYByValue((col.VaHiRow * g + (g - 1) / 2.0) * TickSize);
+                    float yVal = cs.GetYByValue((col.VaLoRow * g + (g - 1) / 2.0) * TickSize);
+                    RenderTarget.DrawLine(new Vector2(x, yVah), new Vector2(x + colW, yVah), DeltaVaStroke.BrushDX, DeltaVaStroke.Width, DeltaVaStroke.StrokeStyle);
+                    RenderTarget.DrawLine(new Vector2(x, yVal), new Vector2(x + colW, yVal), DeltaVaStroke.BrushDX, DeltaVaStroke.Width, DeltaVaStroke.StrokeStyle);
+                }
+
+                // total delta of the period below the column: same bold font as the letter, green / red
+                if (ShowDeltaTotal)
+                {
+                    int tf = TotalsFontSize(colW);
+                    EnsureDeltaTotalFormat(tf);
+                    float yFoot = cs.GetYByValue((col.LoRow * g - 0.5) * TickSize);
+                    string tot = col.Total.ToString(CultureInfo.InvariantCulture);
+                    if (tot.Length * tf * 0.65f > colW) tot = ShortNumber(col.Total);
+                    float boxW = Math.Max(colW, tot.Length * tf * 0.65f + 4f);
+                    SolidColorBrush tb = deltaTextDx;
+                    if (col.Total != 0)
+                    {
+                        Color4 c = col.Total > 0 ? deltaPosColor : deltaNegColor;
+                        tb = col.Total > 0 ? deltaPosDx : deltaNegDx;
+                        tb.Color = new Color4(c.Red, c.Green, c.Blue, 1f);
+                    }
+                    RenderTarget.DrawText(tot, deltaTotalFormat,
+                        new RectangleF(x + colW * 0.5f - boxW * 0.5f, yFoot + tf * 0.1f, boxW, tf * 1.4f), tb);
+                }
+
+                // total volume of the period: below the total delta (or right below the column without it)
+                if (ShowDeltaTotalVolume)
+                {
+                    int vf = TotalsFontSize(colW);
+                    EnsureDeltaTotalFormat(vf);
+                    float yFoot = cs.GetYByValue((col.LoRow * g - 0.5) * TickSize) + vf * 0.1f;
+                    if (ShowDeltaTotal) yFoot += vf * 1.4f;
+                    // full number when it fits in the column, otherwise short form (50660 -> 50.7K)
+                    string tv = col.TotalVol.ToString(CultureInfo.InvariantCulture);
+                    if (tv.Length * vf * 0.65f > colW) tv = ShortNumber(col.TotalVol);
+                    float boxW = Math.Max(colW, tv.Length * vf * 0.65f + 4f);
+                    RenderTarget.DrawText(tv, deltaTotalFormat,
+                        new RectangleF(x + colW * 0.5f - boxW * 0.5f, yFoot, boxW, vf * 1.4f), deltaTextDx);
                 }
 
                 // period letter above the column: always shown, bold, sized on the column width (10-20 px)
@@ -1276,12 +1390,91 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     int hf = (int)Math.Max(10, Math.Min(20, colW * 0.8f));
                     EnsureDeltaHeaderFormat(hf);
                     float yHead = cs.GetYByValue((col.HiRow * g + g - 0.5) * TickSize);
-                    string letter = LetterSet[col.Period % LetterSet.Length].ToString();
+                    int li = col.Period;
+                    if (deltaColsSegStart == deltaBegin && deltaRthFirstPeriod >= 0 && li >= deltaRthFirstPeriod)
+                        li -= deltaRthFirstPeriod;                     // full session: RTH again from A
+                    string letter = LetterSet[li % LetterSet.Length].ToString();
                     float boxW = Math.Max(colW, hf * 1.2f);
                     RenderTarget.DrawText(letter, deltaHeaderFormat,
                         new RectangleF(x + colW * 0.5f - boxW * 0.5f, yHead - hf * 1.5f, boxW, hf * 1.4f), deltaTextDx);
                 }
             }
+        }
+
+        // 950 -> "950", 50660 -> "50.7K", 250400 -> "250K", 1234567 -> "1.23M"
+        private static string ShortNumber(long v)
+        {
+            double a = Math.Abs((double)v);
+            string sign = v < 0 ? "-" : "";
+            if (a >= 1000000) return sign + (a / 1000000.0).ToString(a >= 10000000 ? "0.0" : "0.00", CultureInfo.InvariantCulture) + "M";
+            if (a >= 100000) return sign + (a / 1000.0).ToString("0", CultureInfo.InvariantCulture) + "K";
+            if (a >= 1000) return sign + (a / 1000.0).ToString("0.0", CultureInfo.InvariantCulture) + "K";
+            return v.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // Value area of one period column, on volume: standard two-row expansion from the period POC
+        private void ComputeColumnVa(DeltaColumn col)
+        {
+            if (col.HiRow < col.LoRow || col.PocRow == long.MinValue) return;
+
+            int n = (int)(col.HiRow - col.LoRow + 1);
+            var vols = new long[n];
+            long total = 0;
+            for (int i = 0; i < n; i++)
+            {
+                long v;
+                col.Vol.TryGetValue(col.LoRow + i, out v);
+                vols[i] = v;
+                total += v;
+            }
+
+            int poc = (int)(col.PocRow - col.LoRow);
+            int lo = poc, hi = poc;
+            double target = total * (ValueAreaPercent / 100.0);
+            double acc = vols[poc];
+            while (acc < target && (lo > 0 || hi < n - 1))
+            {
+                long up = 0, dn = 0;
+                if (hi + 1 < n) up += vols[hi + 1];
+                if (hi + 2 < n) up += vols[hi + 2];
+                if (lo - 1 >= 0) dn += vols[lo - 1];
+                if (lo - 2 >= 0) dn += vols[lo - 2];
+
+                bool takeUp = hi + 1 >= n ? false : (lo - 1 < 0 ? true : up >= dn);
+                if (takeUp)
+                {
+                    acc += vols[++hi];
+                    if (hi + 1 < n) acc += vols[++hi];
+                }
+                else
+                {
+                    acc += vols[--lo];
+                    if (lo - 1 >= 0) acc += vols[--lo];
+                }
+            }
+
+            col.VaLoRow = col.LoRow + lo;
+            col.VaHiRow = col.LoRow + hi;
+        }
+
+        // totals font: about half of the period letter (letter = 10-20 px, totals = 7-10 px)
+        private static int TotalsFontSize(float colW)
+        {
+            return (int)Math.Max(7, Math.Min(10, colW * 0.4f));
+        }
+
+        private void EnsureDeltaTotalFormat(int font)
+        {
+            if (deltaTotalFormat != null && deltaTotalFont == font) return;
+            try { deltaTotalFormat?.Dispose(); } catch { }
+            deltaTotalFormat = new TextFormat(Core.Globals.DirectWriteFactory, "Segoe UI",
+                SharpDX.DirectWrite.FontWeight.Bold, SharpDX.DirectWrite.FontStyle.Normal, font)
+            {
+                TextAlignment = SharpDX.DirectWrite.TextAlignment.Center,
+                ParagraphAlignment = ParagraphAlignment.Center,
+                WordWrapping = WordWrapping.NoWrap
+            };
+            deltaTotalFont = font;
         }
 
         private void EnsureDeltaHeaderFormat(int font)
@@ -1394,7 +1587,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 return;   // off screen on the left
 
             float bl, bt, br, bb;
-            if (!RenderProfile(cc, cs, pr, left, sessW, merged, eth, split, g, rowPx, panelTop, panelBottom, out bl, out bt, out br, out bb))
+            if (!RenderProfile(cc, cs, pr, left, sessW, merged, eth, split, isLive, g, rowPx, panelTop, panelBottom, out bl, out bt, out br, out bb))
                 return;
 
             frameHits.Add(new TpoHit { L = bl, T = bt, R = br, B = bb, Begin = hitBegin });
@@ -1577,7 +1770,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         }
 
         // Draws one profile; returns its bounds (left, top, right, bottom) in render pixels
-        private bool RenderProfile(ChartControl cc, ChartScale cs, TpoProfile pr, float left, float sessW, bool merged, bool eth, bool split,
+        private bool RenderProfile(ChartControl cc, ChartScale cs, TpoProfile pr, float left, float sessW, bool merged, bool eth, bool split, bool isLive,
             int g, float rowPx, float panelTop, float panelBottom,
             out float boxL, out float boxT, out float boxR, out float boxB)
         {
@@ -1587,11 +1780,15 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
             float right = left + sessW;
 
-            // longest row = ProfileWidthPercent % of the session width, but one TPO is never wider than
-            // its own time period (30 min TPO on a 30 min chart = 1 bar, on a 5 min chart = 6 bars).
-            // This keeps a young live session from stretching its first letters across the whole session.
-            float periodPx = (effPeriod / (float)barMinutes) * (float)ChartControl.Properties.BarDistance;
-            float cellW = Math.Min(sessW * (ProfileWidthPercent / 100f) / pr.MaxCount, periodPx);
+            // longest row = exactly ProfileWidthPercent % of the session width.
+            // Live profile only: one TPO is never wider than its own time period (1 bar for 30 min TPO on a
+            // 30 min chart), so a young session does not stretch its first letters across the whole session.
+            float cellW = sessW * (ProfileWidthPercent / 100f) / pr.MaxCount;
+            if (isLive)
+            {
+                float periodPx = (effPeriod / (float)barMinutes) * (float)ChartControl.Properties.BarDistance;
+                cellW = Math.Min(cellW, periodPx);
+            }
             if (cellW < 0.3f) cellW = 0.3f;
 
             // letters only when they are readable, otherwise blocks.
@@ -1865,8 +2062,9 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             DisposeLetters();
             try { deltaTextFormat?.Dispose(); } catch { }
             try { deltaHeaderFormat?.Dispose(); } catch { }
-            deltaTextFormat = deltaHeaderFormat = null;
-            deltaFont = deltaHeaderFont = -1;
+            try { deltaTotalFormat?.Dispose(); } catch { }
+            deltaTextFormat = deltaHeaderFormat = deltaTotalFormat = null;
+            deltaFont = deltaHeaderFont = deltaTotalFont = -1;
         }
 
         public override void OnRenderTargetChanged()
@@ -1886,6 +2084,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     if (NakedPocStroke != null) NakedPocStroke.RenderTarget = RenderTarget;
                     if (NakedVaStroke != null) NakedVaStroke.RenderTarget = RenderTarget;
                     if (DeltaPocStroke != null) DeltaPocStroke.RenderTarget = RenderTarget;
+                    if (DeltaVaStroke != null) DeltaVaStroke.RenderTarget = RenderTarget;
                 }
                 catch { }
             }
@@ -2221,6 +2420,30 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         [Display(Name = "Column Width (% of period)", Order = 2, GroupName = "8. Live Delta Columns",
             Description = "Columns scale with the chart zoom: one column per TPO period (1 bar for 30 min TPO on a 30 min chart).")]
         public int DeltaColumnWidthPercent { get; set; }
+
+        [Display(Name = "Show Period Total Delta", Order = 11, GroupName = "8. Live Delta Columns",
+            Description = "Total delta of each period, written below its column (green positive, red negative).")]
+        public bool ShowDeltaTotal { get; set; }
+
+        [Display(Name = "Show Period Total Volume", Order = 12, GroupName = "8. Live Delta Columns",
+            Description = "Total volume of each period, written below the total delta.")]
+        public bool ShowDeltaTotalVolume { get; set; }
+
+        [Display(Name = "Column Mode", Order = 9, GroupName = "8. Live Delta Columns",
+            Description = "Blocks: equal-width blocks colored by delta. VolumeProfile: bar length = volume, color = delta, with value area lines. DeltaProfile: bar length = |delta|, color = delta.")]
+        public TpoDeltaMode DeltaMode { get; set; }
+
+        [Display(Name = "Show Period VA Lines", Order = 13, GroupName = "8. Live Delta Columns",
+            Description = "VolumeProfile mode: VAH / VAL of each period (on volume, Value Area % of group 1).")]
+        public bool ShowDeltaVaLines { get; set; }
+
+        [Display(Name = "Period VA Lines", Order = 14, GroupName = "8. Live Delta Columns")]
+        public Stroke DeltaVaStroke { get; set; }
+
+        [Range(10, 1000)]
+        [Display(Name = "Profile Mode Min Width (% of period)", Order = 10, GroupName = "8. Live Delta Columns",
+            Description = "VolumeProfile / DeltaProfile modes: minimum width of each period's profile (its POC row). Column Width is used when it is larger.")]
+        public int DeltaProfileWidthPercent { get; set; }
 
         [Range(0, 50)]
         [Display(Name = "Column Gap (px)", Order = 3, GroupName = "8. Live Delta Columns",

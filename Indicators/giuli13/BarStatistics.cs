@@ -25,7 +25,8 @@ using NinjaTrader.NinjaScript.Indicators.giuli13;
 // Rows: Delta, Volume, Ask (contracts executed at the ask = aggressive buys),
 //       Bid (contracts executed at the bid = aggressive sells).
 // The bigger the value (compared with the other visible columns of the same row), the stronger the color.
-// The number is printed only when it fits in the cell; on narrow cells only the color is shown.
+// Numbers are all or nothing: shown in every cell when the widest visible number fits the columns
+// (full, or compact 12.3K), otherwise only the colors are shown.
 
 namespace NinjaTrader.NinjaScript.Indicators.giuli13
 {
@@ -64,6 +65,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private readonly object sync = new object();
         private List<Column> columns;
         private List<DateTime> barOpen;     // first trade time of each chart bar (used to place columns inside bars)
+        private List<Column> barCols;       // one column per chart bar ("Align To Chart Bars")
         private long periodTicks;
 
         private double lastPrice;
@@ -78,6 +80,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private SharpDX.DirectWrite.TextFormat dxCellFormat, dxLabelFormat;
         private SharpDX.Color4 cBuy, cSell, cVolume;
         private float digitW, textH;
+        private int lastTextMode;       // 0 = no text, 1 = full numbers, 2 = compact (12.3K); for the on / off hysteresis
 
         protected override void OnStateChange()
         {
@@ -88,7 +91,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     "\r\n- Each column covers 'Column Period' (30 sec, 1 min, 5 min...), independent of the chart bars." +
                     "\r\n- Delta = ask - bid. Volume = all contracts. Ask = contracts executed at the ask (aggressive buys). Bid = contracts executed at the bid (aggressive sells)." +
                     "\r\n- The color gets stronger as the value grows, compared with the other visible columns of the same row." +
-                    "\r\n- The number is printed only when it fits in the cell: zoom in or use a longer Column Period to see it.";
+                    "\r\n- Numbers are all or nothing: shown in every cell when the widest visible number fits, otherwise none. Zoom in or use a longer Column Period to see them.";
                 Calculate = Calculate.OnEachTick;
                 IsOverlay = false;
                 DrawOnPricePanel = false;
@@ -100,6 +103,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
                 // Parameters
                 ColumnPeriod = BarStatisticsPeriod.Min1;
+                AlignToChartBars = false;
                 DaysToCalculate = 1;
 
                 // Rows (top to bottom: Ask, Bid, Delta, Volume)
@@ -130,6 +134,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             {
                 columns = new List<Column>();
                 barOpen = new List<DateTime>();
+                barCols = new List<Column>();
                 periodTicks = TimeSpan.FromSeconds((int)ColumnPeriod).Ticks;
                 lastPrice = 0;
                 lastSide = 1;
@@ -157,7 +162,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
         public override string DisplayName
         {
-            get { return (string.IsNullOrWhiteSpace(ShortName) ? "Bar Statistics" : ShortName) + " (" + PeriodLabel(ColumnPeriod) + ")"; }
+            get { return (string.IsNullOrWhiteSpace(ShortName) ? "Bar Statistics" : ShortName) + " (" + (AlignToChartBars ? "bars" : PeriodLabel(ColumnPeriod)) + ")"; }
         }
 
         private static string PeriodLabel(BarStatisticsPeriod p)
@@ -212,6 +217,16 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                         barOpen.Add(DateTime.MinValue);
                     if (barOpen[idx] == DateTime.MinValue)
                         barOpen[idx] = t;
+
+                    if (AlignToChartBars)
+                    {
+                        while (barCols.Count <= idx)
+                            barCols.Add(null);
+                        Column bc = barCols[idx];
+                        if (bc == null)
+                            barCols[idx] = bc = new Column { Start = t };
+                        if (side > 0) bc.Ask += vol; else bc.Bid += vol;
+                    }
                 }
             }
         }
@@ -357,7 +372,22 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 int from = Math.Max(0, ChartBars.FromIndex);
                 int to = Math.Min(ChartBars.ToIndex, count - 1);
 
-                if (columns.Count > 0 && count > 0 && to >= from)
+                if (AlignToChartBars)
+                {
+                    // one column per chart bar: exactly the slot of the candle
+                    for (int i = from; i <= to && i < barCols.Count; i++)
+                    {
+                        Column c = barCols[i];
+                        if (c == null) continue;
+                        float xc = chartControl.GetXByBarIndex(ChartBars, i);
+                        vis.Add(new VisCol { X0 = xc - half, X1 = xc + half, C = c });
+
+                        maxDelta = Math.Max(maxDelta, Math.Abs(c.Ask - c.Bid));
+                        maxVol = Math.Max(maxVol, c.Ask + c.Bid);
+                        maxAskBid = Math.Max(maxAskBid, Math.Max(c.Ask, c.Bid));
+                    }
+                }
+                else if (columns.Count > 0 && count > 0 && to >= from)
                 {
                     DateTime tFrom = BarOpenTime(from);
                     DateTime tTo = BarsArray[0].GetTime(to);
@@ -378,6 +408,46 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     }
                 }
             }
+
+            // ---- text: all or nothing ----
+            // One decision for the whole panel: the widest visible number must fit the typical column width
+            // (median, so a single narrow column, e.g. the one still forming, does not hide everything).
+            // Full numbers if they fit, otherwise compact (12.3K) if that fits, otherwise no text at all.
+            int textMode = 0;
+            if (vis.Count > 0 && dxCellFormat != null)
+            {
+                var widths = new List<float>(vis.Count);
+                foreach (var vc in vis) widths.Add(vc.X1 - vc.X0);
+                widths.Sort();
+                float cellW = widths[widths.Count / 2];
+
+                // hysteresis: to turn text ON it must fit with a margin, to turn it OFF it must really stop fitting
+                float marginW = lastTextMode != 0 ? 0f : 3f;
+                float marginH = lastTextMode != 0 ? 0f : 1.5f;
+
+                if (textH + marginH <= rowH + 2f)
+                {
+                    string wideFull = "", wideCompact = "";
+                    foreach (var vc in vis)
+                        foreach (Row row in rows)
+                        {
+                            double v = CellValue(row, vc.C);
+                            if (v == 0) continue;
+                            string f = FormatValue(v, false), c2 = FormatValue(v, true);
+                            if (f.Length > wideFull.Length) wideFull = f;
+                            if (c2.Length > wideCompact.Length) wideCompact = c2;
+                        }
+
+                    if (wideFull.Length > 0)
+                    {
+                        if (MeasureText(wideFull) + 2f + marginW <= cellW)
+                            textMode = 1;
+                        else if (MeasureText(wideCompact) + 2f + marginW <= cellW)
+                            textMode = 2;
+                    }
+                }
+            }
+            lastTextMode = textMode;
 
             // ---- cells ----
             for (int r = 0; r < rows.Count; r++)
@@ -415,8 +485,13 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                             (float)Math.Floor(rect.X) + 0.5f, (float)Math.Floor(rect.Y) + 0.5f,
                             (float)Math.Round(rect.Width), (float)Math.Round(rect.Height)), dxBorder, 1f);
 
-                    if (v != 0 && (!DrawCellText(FormatValue(v, false), rect) && Math.Abs(v) >= 1000))
-                        DrawCellText(FormatValue(v, true), rect);
+                    // same text mode for every cell; clipped to the cell so a narrower cell never spills over
+                    if (textMode != 0 && v != 0)
+                    {
+                        RenderTarget.PushAxisAlignedClip(rect, SharpDX.Direct2D1.AntialiasMode.Aliased);
+                        RenderTarget.DrawText(FormatValue(v, textMode == 2), dxCellFormat, rect, dxText);
+                        RenderTarget.PopAxisAlignedClip();
+                    }
                 }
 
                 // row separator across the whole panel (keeps rows readable when cells are too narrow for borders)
@@ -460,20 +535,21 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             RenderTarget.AntialiasMode = oldAA;
         }
 
-        // draws the text centered in the cell only if it fits; returns false if it does not fit
-        private bool DrawCellText(string s, SharpDX.RectangleF rect)
+        private static double CellValue(Row row, Column c)
         {
-            // quick estimate first, so narrow cells cost nothing
-            if (s.Length * digitW > rect.Width - 2f || textH > rect.Height + 2f)
-                return false;
-
-            using (var tl = new SharpDX.DirectWrite.TextLayout(NinjaTrader.Core.Globals.DirectWriteFactory, s, dxCellFormat, rect.Width, rect.Height))
+            switch (row)
             {
-                if (tl.Metrics.Width > rect.Width - 2f)
-                    return false;
-                RenderTarget.DrawTextLayout(new SharpDX.Vector2(rect.X, rect.Y), tl, dxText);
+                case Row.Delta: return c.Ask - c.Bid;
+                case Row.Volume: return c.Ask + c.Bid;
+                case Row.Ask: return c.Ask;
+                default: return c.Bid;
             }
-            return true;
+        }
+
+        private float MeasureText(string s)
+        {
+            using (var tl = new SharpDX.DirectWrite.TextLayout(NinjaTrader.Core.Globals.DirectWriteFactory, s, dxCellFormat, 5000, 1000))
+                return tl.Metrics.Width;
         }
 
         private static string FormatValue(double v, bool compact)
@@ -563,6 +639,10 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         [Display(Name = "Column Period", Order = 0, GroupName = "Parameters",
             Description = "Time covered by each column (Sec = seconds, Min = minutes), independent of the chart bars.")]
         public BarStatisticsPeriod ColumnPeriod { get; set; }
+
+        [Display(Name = "Align To Chart Bars", Order = 2, GroupName = "Parameters",
+            Description = "On: one column per chart bar, as wide as its candle (range, tick, renko... charts). Column Period is ignored. Off: columns of a fixed time (Column Period).")]
+        public bool AlignToChartBars { get; set; }
 
         [Range(0, 365)]
         [Display(Name = "Days To Calculate", Order = 1, GroupName = "Parameters",
