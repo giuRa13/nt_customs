@@ -23,6 +23,10 @@ using WpfBrush = System.Windows.Media.Brush;
 using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
 using WpfColors = System.Windows.Media.Colors;
 using WpfBrushes = System.Windows.Media.Brushes;
+
+// quick bar (WPF), aliased to avoid clashes with SharpDX types
+using SW = System.Windows;
+using SWC = System.Windows.Controls;
 #endregion
 
 // Volume profile for every leg (rotation based). Completed legs are cached, the current leg
@@ -42,6 +46,19 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
     {
         FromLegHigh = 0,   // first row starts at the leg's highest traded price, rows go down from there
         GlobalGrid = 1     // rows sit on one fixed price grid shared by all legs
+    }
+
+    public enum LegVPDisplay
+    {
+        ProfileAndVwap = 0,   // everything
+        ProfileOnly = 1,      // profiles (with frame and POC/VAH/VAL), no VWAP
+        VwapOnly = 2          // only the anchored VWAP of each leg
+    }
+
+    public enum LegVPProfileStyle
+    {
+        Filled = 0,   // solid bars
+        Border = 1    // only the outline of the profile shape
     }
 
     public enum LegVPRotationMode
@@ -76,6 +93,14 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         public Dictionary<long, long> Vol = new Dictionary<long, long>();
     }
 
+    // Anchored VWAP of one leg, one value per bar (index 0 = leg's first bar)
+    internal class LegVPVwap
+    {
+        public int Start, End, StartPart, EndPart;
+        public double[] Vwap, Sd;
+        public double SumV, SumPV, SumP2V;   // totals at the last bar, to extend the live leg cheaply
+    }
+
     public class LegVolumeProfile : Indicator
     {
         private readonly object sync = new object();
@@ -105,6 +130,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private Dictionary<int, LegVPAgg> aggCache;                                    // closed spans, key = leg start bar
         private readonly Dictionary<long, long> openLegTicks = new Dictionary<long, long>(); // scratch for the live leg
         private long[] rowBuf = new long[256];
+        private Dictionary<int, LegVPVwap> vwapCache = new Dictionary<int, LegVPVwap>();   // closed legs, key = start bar
 
         private TextFormat textFormat;
         private int lastFontSize = -1;
@@ -129,6 +155,8 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 ResetOnNewSession = true;
 
                 // Profiles
+                DisplayMode = LegVPDisplay.ProfileAndVwap;
+                ProfileStyle = LegVPProfileStyle.Filled;
                 LegsToDisplay = 10;
                 TicksPerRow = 1;
                 ValueAreaPercent = 70;
@@ -138,6 +166,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 RowAlignment = LegVPRowAlign.FromLegHigh;
                 MaxProfileWidthPx = 600;
                 CurrentLegOffsetPx = 50;
+                LeftToRight = false;
 
                 // Leg frame: each side can be shown or hidden
                 ShowLeftLine = true;
@@ -164,11 +193,22 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 ShowValLine = true;
                 ValStroke = new Stroke(MakeBrush("#FF5B6473"), DashStyleHelper.Dash, 1);
 
+                // VWAP of each leg (color depends on where the current price is)
+                VwapAboveStroke = new Stroke(MakeBrush("#FFCC2740"), DashStyleHelper.Solid, 2);
+                VwapBelowStroke = new Stroke(MakeBrush("#FF378CFF"), DashStyleHelper.Solid, 2);
+                ShowVwapBands = false;
+                VwapBand1Mult = 1.0;
+                VwapBand2Mult = 2.0;
+                VwapBandStroke = new Stroke(WpfBrushes.Gray, DashStyleHelper.Dot, 1);
+
                 // Text
                 ShowValues = false;
                 AutoFontMin = 6;
                 AutoFontMax = 18;
                 TextBrush = WpfBrushes.LightGray;
+
+                // Quick bar
+                ShowQuickBar = true;
             }
             else if (State == State.Configure)
             {
@@ -184,6 +224,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 pinnedPivots = new HashSet<int>();
                 curTickBar = -1;
                 aggCache = new Dictionary<int, LegVPAgg>();
+                vwapCache = new Dictionary<int, LegVPVwap>();
 
                 legHigh = legLow = double.NaN;
                 legHighBar = legLowBar = -1;
@@ -191,10 +232,90 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 lastSessionBarHandled = -1;
                 lastDetectedBar = -1;
             }
+            else if (State == State.Historical)
+            {
+                if (ShowQuickBar && ChartControl != null && quickGroup == null)
+                    ChartControl.Dispatcher.InvokeAsync(AddQuickBar);
+            }
             else if (State == State.Terminated)
             {
+                RemoveQuickBar();
                 DisposeDx();
             }
+        }
+
+        // =====================================================================
+        //  QUICK BAR: switches at the bottom right of the chart window, in the bar shared with the
+        //  other giuli13 indicators (GiuliQuickBar.cs). This indicator adds its own group.
+        // =====================================================================
+        private NinjaTrader.Gui.Chart.Chart chartWindow;
+        private SWC.StackPanel quickGroup;
+
+        private void AddQuickBar()
+        {
+            try
+            {
+                if (quickGroup != null || ChartControl == null || State >= State.Terminated)
+                    return;
+                NinjaTrader.Gui.Chart.Chart w;
+                quickGroup = GiuliQuickBar.AddGroup(ChartControl, out w);
+                chartWindow = w;
+                if (quickGroup == null)
+                    return;
+
+                // ---- switches (add new ones here) ----
+                AddToggle("Leg VA/POC", "POC, VAH and VAL lines of the leg profiles on / off",
+                    ShowPocLine || ShowVahLine || ShowValLine,
+                    on => { ShowPocLine = on; ShowVahLine = on; ShowValLine = on; });
+                AddToggle("Leg Border", "Leg profiles: border only (on) or filled bars (off)",
+                    ProfileStyle == LegVPProfileStyle.Border,
+                    on => ProfileStyle = on ? LegVPProfileStyle.Border : LegVPProfileStyle.Filled);
+
+                if (chartWindow.MainTabControl != null)
+                    chartWindow.MainTabControl.SelectionChanged += OnTabChanged;
+                GiuliQuickBar.UpdateVisibility(chartWindow, ChartControl, quickGroup);
+            }
+            catch (Exception e)
+            {
+                Print("LegVolumeProfile: quick bar not available (" + e.Message + ")");
+            }
+        }
+
+        private void AddToggle(string text, string tip, bool state, Action<bool> apply)
+        {
+            GiuliQuickBar.AddSwitch(quickGroup, text, tip, state, on =>
+            {
+                apply(on);
+                ForceRefresh();
+            });
+        }
+
+        private void RemoveQuickBar()
+        {
+            var cw = chartWindow;
+            var g = quickGroup;
+            chartWindow = null;
+            quickGroup = null;
+            if (cw == null || g == null)
+                return;
+
+            cw.Dispatcher.InvokeAsync(() =>
+            {
+                try
+                {
+                    if (cw.MainTabControl != null)
+                        cw.MainTabControl.SelectionChanged -= OnTabChanged;
+                    GiuliQuickBar.RemoveGroup(cw, g);
+                }
+                catch { }
+            });
+        }
+
+        // the group is shown only while the tab of this chart is selected
+        private void OnTabChanged(object sender, SWC.SelectionChangedEventArgs e)
+        {
+            if (chartWindow != null && e.Source == chartWindow.MainTabControl)
+                GiuliQuickBar.UpdateVisibility(chartWindow, ChartControl, quickGroup);
         }
 
         // =====================================================================
@@ -537,14 +658,21 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 if (e < from) break;         // everything older is further left, off screen
                 if (s > to) continue;        // leg is right of the visible range
 
-                var ticks = GetLegTicks(s, e, startPart, endPart, lastIdx);
-                if (ticks.Count == 0) continue;
+                if (DisplayMode != LegVPDisplay.VwapOnly)
+                {
+                    var ticks = GetLegTicks(s, e, startPart, endPart, lastIdx);
+                    if (ticks.Count > 0)
+                    {
+                        // Only the live leg (the one ending on the last bar) is pushed right, away from the live candles.
+                        // As soon as a new leg takes over the last bar, this one goes back to its own last bar.
+                        float offsetPx = (e == lastIdx) ? CurrentLegOffsetPx : 0f;
+                        RenderLeg(chartControl, chartScale, s, e, ticks, barW, groupTicks, font, offsetPx);
+                    }
+                }
 
-                // Only the live leg (the one ending on the last bar) is pushed right, away from the live candles.
-                // As soon as a new leg takes over the last bar, this one goes back to its own last bar.
-                float offsetPx = (e == lastIdx) ? CurrentLegOffsetPx : 0f;
-
-                RenderLeg(chartControl, chartScale, s, e, ticks, barW, groupTicks, font, offsetPx);
+                // anchored VWAP curve: restarts at the start of every leg and follows it bar by bar
+                if (DisplayMode != LegVPDisplay.ProfileOnly)
+                    DrawLegVwap(chartControl, chartScale, s, e, startPart, endPart, lastIdx, from, to);
             }
         }
 
@@ -627,10 +755,17 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             }
 
             // ---- Rows ----
-            float textRight = spineX - 3f;
-            float textLeft = spineX - width;
+            // Right to left (default): bars start at the leg end and grow left.
+            // Left to right: bars start at the leg start and grow right.
+            float anchorX = LeftToRight ? legLeftX : spineX;
+            float textLeft = LeftToRight ? anchorX + 3f : anchorX - width;
+            float textRight = LeftToRight ? anchorX + width : anchorX - 3f;
             bool textOk = font > 0 && textFormat != null
                 && (textRight - textLeft) >= (maxVol.ToString().Length * font * 0.62f + 6f);
+
+            bool border = ProfileStyle == LegVPProfileStyle.Border;
+            if (border)
+                DrawProfileBorder(chartScale, vols, rowCount, minKey, groupTicks, anchorX, width, maxVol, poc, vaLow, vaHigh);
 
             for (int i = 0; i < rowCount; i++)
             {
@@ -649,20 +784,201 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 float w = (float)(width * (v / (double)maxVol));
                 if (w <= 0.5f) continue;
 
-                var brush = (i == poc) ? pocBrushDx : ((i >= vaLow && i <= vaHigh) ? vaBrushDx : profileBrushDx);
-                RenderTarget.FillRectangle(new RectangleF(spineX - w, top, w, height), brush);
+                if (!border)
+                {
+                    var brush = (i == poc) ? pocBrushDx : ((i >= vaLow && i <= vaHigh) ? vaBrushDx : profileBrushDx);
+                    RenderTarget.FillRectangle(new RectangleF(LeftToRight ? anchorX : anchorX - w, top, w, height), brush);
+                }
 
                 if (textOk && height >= font + 2)
                     RenderTarget.DrawText(v.ToString(), textFormat,
                         new RectangleF(textLeft, top, textRight - textLeft, height), textBrushDx);
             }
 
-            // ---- POC / VAH / VAL lines: drawn from the leg end back toward the leg start, for the chosen % of the leg ----
-            float lineRight = spineX;
-            float lineLeft = spineX - (spineX - legLeftX) * (LevelLineLengthPercent / 100f);
+            // ---- POC / VAH / VAL lines: start at the profile anchor and cover the chosen % of the leg ----
+            float lineLen = (spineX - legLeftX) * (LevelLineLengthPercent / 100f);
+            float lineLeft = LeftToRight ? legLeftX : spineX - lineLen;
+            float lineRight = LeftToRight ? legLeftX + lineLen : spineX;
             if (ShowValLine) DrawLevelLine(chartScale, ValStroke, minKey, vaLow, groupTicks, lineLeft, lineRight, panelTop, panelBottom);
             if (ShowVahLine) DrawLevelLine(chartScale, VahStroke, minKey, vaHigh, groupTicks, lineLeft, lineRight, panelTop, panelBottom);
             if (ShowPocLine) DrawLevelLine(chartScale, PocStroke, minKey, poc, groupTicks, lineLeft, lineRight, panelTop, panelBottom);
+        }
+
+        // Outline of the profile shape: a stepped line along the tips of the bars, closed on the anchor side
+        // (top, bottom and the vertical edge where the bars start). Each piece takes the colour of its row
+        // (normal / value area / POC).
+        private void DrawProfileBorder(ChartScale chartScale, long[] vols, int rowCount, long minKey, int g,
+            float anchorX, float width, long maxVol, int poc, int vaLow, int vaHigh)
+        {
+            float dir = LeftToRight ? 1f : -1f;
+            float prevTip = anchorX, prevBoundaryY = 0f;
+
+            for (int i = 0; i < rowCount; i++)
+            {
+                long lowTick = minKey + i * (long)g;
+                float yTop = chartScale.GetYByValue((lowTick + g - 0.5) * TickSize);   // upper edge of the row
+                float yBot = chartScale.GetYByValue((lowTick - 0.5) * TickSize);       // lower edge of the row
+                float tip = anchorX + dir * (float)(width * (Math.Max(0, vols[i]) / (double)maxVol));
+
+                var brush = (i == poc) ? pocBrushDx : ((i >= vaLow && i <= vaHigh) ? vaBrushDx : profileBrushDx);
+
+                // horizontal step from the row below (or from the anchor for the lowest row)
+                float fromX = (i == 0) ? anchorX : prevTip;
+                float stepY = (i == 0) ? yBot : prevBoundaryY;
+                if (Math.Abs(tip - fromX) > 0.1f)
+                    RenderTarget.DrawLine(new Vector2(fromX, stepY), new Vector2(tip, stepY), brush, 1f);
+
+                // vertical edge along the tip of this row
+                if (Math.Abs(tip - anchorX) > 0.1f)
+                    RenderTarget.DrawLine(new Vector2(tip, yBot), new Vector2(tip, yTop), brush, 1f);
+
+                // close the shape on top of the highest row
+                if (i == rowCount - 1 && Math.Abs(tip - anchorX) > 0.1f)
+                    RenderTarget.DrawLine(new Vector2(tip, yTop), new Vector2(anchorX, yTop), brush, 1f);
+
+                // vertical line on the anchor side (right edge for right-to-left profiles, left edge for left-to-right),
+                // one piece per row in the colour of that row, so the shape is fully closed
+                RenderTarget.DrawLine(new Vector2(anchorX, yBot), new Vector2(anchorX, yTop), brush, 1f);
+
+                prevTip = tip;
+                prevBoundaryY = yTop;
+            }
+        }
+
+        // Adds one bar's volume to the running sums (pivot bars split at the extreme, like the profile). Call under lock.
+        private void AddBarToVwap(int b, int startBar, int startPart, int endBar, int endPart,
+            ref double sv, ref double spv, ref double sp2v)
+        {
+            if (b < 0 || b >= barVol.Count) return;
+            splits.TryGetValue(b, out LegVPSplit sp);
+
+            if (b == startBar && startPart != 0 && sp != null)
+            {
+                AddSums(startPart > 0 ? sp.AfterHigh : sp.AfterLow, 1, ref sv, ref spv, ref sp2v);
+                return;
+            }
+
+            AddSums(barVol[b], 1, ref sv, ref spv, ref sp2v);
+            if (b == endBar && endPart != 0 && sp != null)
+                AddSums(endPart > 0 ? sp.AfterHigh : sp.AfterLow, -1, ref sv, ref spv, ref sp2v);
+        }
+
+        private void AddSums(Dictionary<long, long> map, int sign, ref double sv, ref double spv, ref double sp2v)
+        {
+            foreach (var kv in map)
+            {
+                double pr = kv.Key * TickSize, v = sign * kv.Value;
+                sv += v; spv += pr * v; sp2v += pr * pr * v;
+            }
+        }
+
+        // VWAP / std dev of every bar of a CLOSED span (cached: closed bars never change)
+        private LegVPVwap GetClosedVwap(int start, int end, int startPart, int endPart)
+        {
+            if (vwapCache.TryGetValue(start, out LegVPVwap c) && c.End == end && c.StartPart == startPart && c.EndPart == endPart)
+                return c;
+
+            int n = Math.Max(0, end - start + 1);
+            var r = new LegVPVwap
+            {
+                Start = start,
+                End = end,
+                StartPart = startPart,
+                EndPart = endPart,
+                Vwap = new double[n],
+                Sd = new double[n]
+            };
+            double sv = 0, spv = 0, sp2v = 0;
+
+            lock (sync)
+            {
+                for (int k = 0; k < n; k++)
+                {
+                    AddBarToVwap(start + k, start, startPart, end, endPart, ref sv, ref spv, ref sp2v);
+                    SetPoint(r, k, sv, spv, sp2v);
+                }
+            }
+
+            r.SumV = sv; r.SumPV = spv; r.SumP2V = sp2v;
+            if (vwapCache.Count > 2000) vwapCache.Clear();
+            vwapCache[start] = r;
+            return r;
+        }
+
+        private static void SetPoint(LegVPVwap r, int k, double sv, double spv, double sp2v)
+        {
+            if (sv <= 0)
+            {
+                r.Vwap[k] = k > 0 ? r.Vwap[k - 1] : double.NaN;
+                r.Sd[k] = k > 0 ? r.Sd[k - 1] : 0;
+                return;
+            }
+            double vw = spv / sv;
+            r.Vwap[k] = vw;
+            r.Sd[k] = Math.Sqrt(Math.Max(0, sp2v / sv - vw * vw));
+        }
+
+        private void DrawLegVwap(ChartControl chartControl, ChartScale chartScale, int s, int e,
+            int startPart, int endPart, int lastIdx, int from, int to)
+        {
+            double[] vwap, sd;
+
+            if (e < lastIdx)
+            {
+                var c = GetClosedVwap(s, e, startPart, endPart);
+                vwap = c.Vwap; sd = c.Sd;
+            }
+            else
+            {
+                // live leg: cached closed bars + the forming bar
+                int n = e - s + 1;
+                vwap = new double[n]; sd = new double[n];
+                double sv = 0, spv = 0, sp2v = 0;
+
+                if (lastIdx - 1 >= s)
+                {
+                    var c = GetClosedVwap(s, lastIdx - 1, startPart, 0);
+                    Array.Copy(c.Vwap, vwap, c.Vwap.Length);
+                    Array.Copy(c.Sd, sd, c.Sd.Length);
+                    sv = c.SumV; spv = c.SumPV; sp2v = c.SumP2V;
+                }
+
+                lock (sync) { AddBarToVwap(lastIdx, s, startPart, e, 0, ref sv, ref spv, ref sp2v); }
+                var tmp = new LegVPVwap { Vwap = vwap, Sd = sd };
+                SetPoint(tmp, n - 1, sv, spv, sp2v);
+            }
+
+            int b0 = Math.Max(s, from - 1), b1 = Math.Min(e, to + 1);
+            for (int b = Math.Max(b0, s + 1); b <= b1; b++)
+            {
+                double v0 = vwap[b - 1 - s], v1 = vwap[b - s];
+                if (double.IsNaN(v0) || double.IsNaN(v1)) continue;
+
+                float x0 = chartControl.GetXByBarIndex(ChartBars, b - 1);
+                float x1 = chartControl.GetXByBarIndex(ChartBars, b);
+
+                // colour of each segment: VWAP above that bar's close -> "above", below -> "below"
+                var stroke = v1 >= ChartBars.Bars.GetClose(b) ? VwapAboveStroke : VwapBelowStroke;
+                DrawSeg(chartScale, stroke, x0, v0, x1, v1);
+
+                if (ShowVwapBands)
+                {
+                    double d0 = sd[b - 1 - s], d1 = sd[b - s];
+                    foreach (double m in new[] { VwapBand1Mult, VwapBand2Mult })
+                    {
+                        if (m <= 0) continue;
+                        DrawSeg(chartScale, VwapBandStroke, x0, v0 + m * d0, x1, v1 + m * d1);
+                        DrawSeg(chartScale, VwapBandStroke, x0, v0 - m * d0, x1, v1 - m * d1);
+                    }
+                }
+            }
+        }
+
+        private void DrawSeg(ChartScale chartScale, Stroke stroke, float x0, double p0, float x1, double p1)
+        {
+            if (stroke == null || stroke.BrushDX == null) return;
+            RenderTarget.DrawLine(new Vector2(x0, chartScale.GetYByValue(p0)), new Vector2(x1, chartScale.GetYByValue(p1)),
+                stroke.BrushDX, stroke.Width, stroke.StrokeStyle);
         }
 
         private void DrawFrameLine(Stroke stroke, float x0, float y0, float x1, float y1)
@@ -829,6 +1145,9 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     if (TopStroke != null) TopStroke.RenderTarget = RenderTarget;
                     if (BottomStroke != null) BottomStroke.RenderTarget = RenderTarget;
                     if (RightStroke != null) RightStroke.RenderTarget = RenderTarget;
+                    if (VwapAboveStroke != null) VwapAboveStroke.RenderTarget = RenderTarget;
+                    if (VwapBelowStroke != null) VwapBelowStroke.RenderTarget = RenderTarget;
+                    if (VwapBandStroke != null) VwapBandStroke.RenderTarget = RenderTarget;
                 }
                 catch { }
             }
@@ -869,6 +1188,16 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
 
         // ===== Profiles =====
         [NinjaScriptProperty]
+        [Display(Name = "Display", Order = -2, GroupName = "Profiles",
+            Description = "ProfileAndVwap: everything. ProfileOnly: profiles with frame and POC/VAH/VAL, no VWAP. VwapOnly: only the anchored VWAP of each leg.")]
+        public LegVPDisplay DisplayMode { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Profile Style", Order = -1, GroupName = "Profiles",
+            Description = "Filled: solid bars. Border: only the outline of the profile shape (same colours: profile, value area, POC).")]
+        public LegVPProfileStyle ProfileStyle { get; set; }
+
+        [NinjaScriptProperty]
         [Range(1, 1000)]
         [Display(Name = "Legs To Display", Order = 0, GroupName = "Profiles",
             Description = "Number of most recent legs that get a profile (1 = current leg only).")]
@@ -907,6 +1236,11 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         [Display(Name = "Current Leg Offset (px)", Order = 3, GroupName = "Layout",
             Description = "Moves ONLY the live leg's profile this many pixels to the right of the last bar, so it does not cover the live candles. When a new leg starts, the old one returns to its normal position. Increase the chart's Right Side Margin to make room.")]
         public int CurrentLegOffsetPx { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Profile Left To Right", Order = 4, GroupName = "Layout",
+            Description = "Off (default): profile bars start at the leg end and grow left. On: they start at the leg start and grow right. POC/VAH/VAL/VWAP lines follow the same side.")]
+        public bool LeftToRight { get; set; }
 
         // ===== Leg Frame =====
         [NinjaScriptProperty]
@@ -1015,6 +1349,35 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         [Display(Name = "VAL Line", Order = 5, GroupName = "Lines")]
         public Stroke ValStroke { get; set; }
 
+        // ===== VWAP =====
+        [Display(Name = "VWAP Above Price", Order = 1, GroupName = "VWAP",
+            Description = "Line style where the VWAP is above the bar's close.")]
+        public Stroke VwapAboveStroke { get; set; }
+
+        [Display(Name = "VWAP Below Price", Order = 2, GroupName = "VWAP",
+            Description = "Line style where the VWAP is below the bar's close.")]
+        public Stroke VwapBelowStroke { get; set; }
+
+        [NinjaScriptProperty]
+        [Display(Name = "Show Std Dev Bands", Order = 3, GroupName = "VWAP",
+            Description = "Volume weighted standard deviation bands around each leg's VWAP.")]
+        public bool ShowVwapBands { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "Band 1 Multiplier", Order = 4, GroupName = "VWAP",
+            Description = "Distance of the first band pair in standard deviations (0 = hidden).")]
+        public double VwapBand1Mult { get; set; }
+
+        [NinjaScriptProperty]
+        [Range(0.0, 10.0)]
+        [Display(Name = "Band 2 Multiplier", Order = 5, GroupName = "VWAP",
+            Description = "Distance of the second band pair in standard deviations (0 = hidden).")]
+        public double VwapBand2Mult { get; set; }
+
+        [Display(Name = "Bands Line", Order = 6, GroupName = "VWAP")]
+        public Stroke VwapBandStroke { get; set; }
+
         // ===== Text =====
         [NinjaScriptProperty]
         [Display(Name = "Show Values", Order = 0, GroupName = "Text",
@@ -1043,6 +1406,11 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             set { TextBrush = Serialize.StringToBrush(value); }
         }
 
+        // ===== Quick Bar =====
+        [Display(Name = "Show Quick Bar", Order = 0, GroupName = "Quick Bar",
+            Description = "Switches at the bottom right of the chart window (shared with the other giuli13 indicators): Leg VA/POC lines on / off, Leg Border = border or filled profiles.")]
+        public bool ShowQuickBar { get; set; }
+
         #endregion
     }
 }
@@ -1054,18 +1422,18 @@ namespace NinjaTrader.NinjaScript.Indicators
 	public partial class Indicator : NinjaTrader.Gui.NinjaScript.IndicatorRenderBase
 	{
 		private giuli13.LegVolumeProfile[] cacheLegVolumeProfile;
-		public giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
-			return LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showValues, autoFontMin, autoFontMax, textBrush);
+			return LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, displayMode, profileStyle, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, leftToRight, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showVwapBands, vwapBand1Mult, vwapBand2Mult, showValues, autoFontMin, autoFontMax, textBrush);
 		}
 
-		public giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input, LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input, LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
 			if (cacheLegVolumeProfile != null)
 				for (int idx = 0; idx < cacheLegVolumeProfile.Length; idx++)
-					if (cacheLegVolumeProfile[idx] != null && cacheLegVolumeProfile[idx].RotationMode == rotationMode && cacheLegVolumeProfile[idx].RotationPoints == rotationPoints && cacheLegVolumeProfile[idx].ResetOnNewSession == resetOnNewSession && cacheLegVolumeProfile[idx].LegsToDisplay == legsToDisplay && cacheLegVolumeProfile[idx].TicksPerRow == ticksPerRow && cacheLegVolumeProfile[idx].ValueAreaPercent == valueAreaPercent && cacheLegVolumeProfile[idx].WidthMode == widthMode && cacheLegVolumeProfile[idx].MaxProfileWidthPx == maxProfileWidthPx && cacheLegVolumeProfile[idx].RowAlignment == rowAlignment && cacheLegVolumeProfile[idx].CurrentLegOffsetPx == currentLegOffsetPx && cacheLegVolumeProfile[idx].ShowLeftLine == showLeftLine && cacheLegVolumeProfile[idx].ShowTopLine == showTopLine && cacheLegVolumeProfile[idx].ShowBottomLine == showBottomLine && cacheLegVolumeProfile[idx].ShowRightLine == showRightLine && cacheLegVolumeProfile[idx].ProfileBrush == profileBrush && cacheLegVolumeProfile[idx].ValueAreaBrush == valueAreaBrush && cacheLegVolumeProfile[idx].PocBrush == pocBrush && cacheLegVolumeProfile[idx].ProfileOpacity == profileOpacity && cacheLegVolumeProfile[idx].LevelLineLengthPercent == levelLineLengthPercent && cacheLegVolumeProfile[idx].ShowPocLine == showPocLine && cacheLegVolumeProfile[idx].ShowVahLine == showVahLine && cacheLegVolumeProfile[idx].ShowValLine == showValLine && cacheLegVolumeProfile[idx].ShowValues == showValues && cacheLegVolumeProfile[idx].AutoFontMin == autoFontMin && cacheLegVolumeProfile[idx].AutoFontMax == autoFontMax && cacheLegVolumeProfile[idx].TextBrush == textBrush && cacheLegVolumeProfile[idx].EqualsInput(input))
+					if (cacheLegVolumeProfile[idx] != null && cacheLegVolumeProfile[idx].RotationMode == rotationMode && cacheLegVolumeProfile[idx].RotationPoints == rotationPoints && cacheLegVolumeProfile[idx].ResetOnNewSession == resetOnNewSession && cacheLegVolumeProfile[idx].DisplayMode == displayMode && cacheLegVolumeProfile[idx].ProfileStyle == profileStyle && cacheLegVolumeProfile[idx].LegsToDisplay == legsToDisplay && cacheLegVolumeProfile[idx].TicksPerRow == ticksPerRow && cacheLegVolumeProfile[idx].ValueAreaPercent == valueAreaPercent && cacheLegVolumeProfile[idx].WidthMode == widthMode && cacheLegVolumeProfile[idx].MaxProfileWidthPx == maxProfileWidthPx && cacheLegVolumeProfile[idx].RowAlignment == rowAlignment && cacheLegVolumeProfile[idx].CurrentLegOffsetPx == currentLegOffsetPx && cacheLegVolumeProfile[idx].LeftToRight == leftToRight && cacheLegVolumeProfile[idx].ShowLeftLine == showLeftLine && cacheLegVolumeProfile[idx].ShowTopLine == showTopLine && cacheLegVolumeProfile[idx].ShowBottomLine == showBottomLine && cacheLegVolumeProfile[idx].ShowRightLine == showRightLine && cacheLegVolumeProfile[idx].ProfileBrush == profileBrush && cacheLegVolumeProfile[idx].ValueAreaBrush == valueAreaBrush && cacheLegVolumeProfile[idx].PocBrush == pocBrush && cacheLegVolumeProfile[idx].ProfileOpacity == profileOpacity && cacheLegVolumeProfile[idx].LevelLineLengthPercent == levelLineLengthPercent && cacheLegVolumeProfile[idx].ShowPocLine == showPocLine && cacheLegVolumeProfile[idx].ShowVahLine == showVahLine && cacheLegVolumeProfile[idx].ShowValLine == showValLine && cacheLegVolumeProfile[idx].ShowVwapBands == showVwapBands && cacheLegVolumeProfile[idx].VwapBand1Mult == vwapBand1Mult && cacheLegVolumeProfile[idx].VwapBand2Mult == vwapBand2Mult && cacheLegVolumeProfile[idx].ShowValues == showValues && cacheLegVolumeProfile[idx].AutoFontMin == autoFontMin && cacheLegVolumeProfile[idx].AutoFontMax == autoFontMax && cacheLegVolumeProfile[idx].TextBrush == textBrush && cacheLegVolumeProfile[idx].EqualsInput(input))
 						return cacheLegVolumeProfile[idx];
-			return CacheIndicator<giuli13.LegVolumeProfile>(new giuli13.LegVolumeProfile(){ RotationMode = rotationMode, RotationPoints = rotationPoints, ResetOnNewSession = resetOnNewSession, LegsToDisplay = legsToDisplay, TicksPerRow = ticksPerRow, ValueAreaPercent = valueAreaPercent, WidthMode = widthMode, MaxProfileWidthPx = maxProfileWidthPx, RowAlignment = rowAlignment, CurrentLegOffsetPx = currentLegOffsetPx, ShowLeftLine = showLeftLine, ShowTopLine = showTopLine, ShowBottomLine = showBottomLine, ShowRightLine = showRightLine, ProfileBrush = profileBrush, ValueAreaBrush = valueAreaBrush, PocBrush = pocBrush, ProfileOpacity = profileOpacity, LevelLineLengthPercent = levelLineLengthPercent, ShowPocLine = showPocLine, ShowVahLine = showVahLine, ShowValLine = showValLine, ShowValues = showValues, AutoFontMin = autoFontMin, AutoFontMax = autoFontMax, TextBrush = textBrush }, input, ref cacheLegVolumeProfile);
+			return CacheIndicator<giuli13.LegVolumeProfile>(new giuli13.LegVolumeProfile(){ RotationMode = rotationMode, RotationPoints = rotationPoints, ResetOnNewSession = resetOnNewSession, DisplayMode = displayMode, ProfileStyle = profileStyle, LegsToDisplay = legsToDisplay, TicksPerRow = ticksPerRow, ValueAreaPercent = valueAreaPercent, WidthMode = widthMode, MaxProfileWidthPx = maxProfileWidthPx, RowAlignment = rowAlignment, CurrentLegOffsetPx = currentLegOffsetPx, LeftToRight = leftToRight, ShowLeftLine = showLeftLine, ShowTopLine = showTopLine, ShowBottomLine = showBottomLine, ShowRightLine = showRightLine, ProfileBrush = profileBrush, ValueAreaBrush = valueAreaBrush, PocBrush = pocBrush, ProfileOpacity = profileOpacity, LevelLineLengthPercent = levelLineLengthPercent, ShowPocLine = showPocLine, ShowVahLine = showVahLine, ShowValLine = showValLine, ShowVwapBands = showVwapBands, VwapBand1Mult = vwapBand1Mult, VwapBand2Mult = vwapBand2Mult, ShowValues = showValues, AutoFontMin = autoFontMin, AutoFontMax = autoFontMax, TextBrush = textBrush }, input, ref cacheLegVolumeProfile);
 		}
 	}
 }
@@ -1074,14 +1442,14 @@ namespace NinjaTrader.NinjaScript.MarketAnalyzerColumns
 {
 	public partial class MarketAnalyzerColumn : MarketAnalyzerColumnBase
 	{
-		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
-			return indicator.LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showValues, autoFontMin, autoFontMax, textBrush);
+			return indicator.LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, displayMode, profileStyle, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, leftToRight, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showVwapBands, vwapBand1Mult, vwapBand2Mult, showValues, autoFontMin, autoFontMax, textBrush);
 		}
 
-		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input , LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input , LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
-			return indicator.LegVolumeProfile(input, rotationMode, rotationPoints, resetOnNewSession, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showValues, autoFontMin, autoFontMax, textBrush);
+			return indicator.LegVolumeProfile(input, rotationMode, rotationPoints, resetOnNewSession, displayMode, profileStyle, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, leftToRight, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showVwapBands, vwapBand1Mult, vwapBand2Mult, showValues, autoFontMin, autoFontMax, textBrush);
 		}
 	}
 }
@@ -1090,14 +1458,14 @@ namespace NinjaTrader.NinjaScript.Strategies
 {
 	public partial class Strategy : NinjaTrader.Gui.NinjaScript.StrategyRenderBase
 	{
-		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
-			return indicator.LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showValues, autoFontMin, autoFontMax, textBrush);
+			return indicator.LegVolumeProfile(Input, rotationMode, rotationPoints, resetOnNewSession, displayMode, profileStyle, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, leftToRight, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showVwapBands, vwapBand1Mult, vwapBand2Mult, showValues, autoFontMin, autoFontMax, textBrush);
 		}
 
-		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input , LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
+		public Indicators.giuli13.LegVolumeProfile LegVolumeProfile(ISeries<double> input , LegVPRotationMode rotationMode, double rotationPoints, bool resetOnNewSession, LegVPDisplay displayMode, LegVPProfileStyle profileStyle, int legsToDisplay, int ticksPerRow, int valueAreaPercent, LegVPWidthMode widthMode, int maxProfileWidthPx, LegVPRowAlign rowAlignment, int currentLegOffsetPx, bool leftToRight, bool showLeftLine, bool showTopLine, bool showBottomLine, bool showRightLine, WpfBrush profileBrush, WpfBrush valueAreaBrush, WpfBrush pocBrush, float profileOpacity, int levelLineLengthPercent, bool showPocLine, bool showVahLine, bool showValLine, bool showVwapBands, double vwapBand1Mult, double vwapBand2Mult, bool showValues, int autoFontMin, int autoFontMax, WpfBrush textBrush)
 		{
-			return indicator.LegVolumeProfile(input, rotationMode, rotationPoints, resetOnNewSession, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showValues, autoFontMin, autoFontMax, textBrush);
+			return indicator.LegVolumeProfile(input, rotationMode, rotationPoints, resetOnNewSession, displayMode, profileStyle, legsToDisplay, ticksPerRow, valueAreaPercent, widthMode, maxProfileWidthPx, rowAlignment, currentLegOffsetPx, leftToRight, showLeftLine, showTopLine, showBottomLine, showRightLine, profileBrush, valueAreaBrush, pocBrush, profileOpacity, levelLineLengthPercent, showPocLine, showVahLine, showValLine, showVwapBands, vwapBand1Mult, vwapBand2Mult, showValues, autoFontMin, autoFontMax, textBrush);
 		}
 	}
 }

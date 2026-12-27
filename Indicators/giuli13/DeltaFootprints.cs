@@ -32,6 +32,13 @@ using SWC = System.Windows.Controls;
 
 namespace NinjaTrader.NinjaScript.Indicators.giuli13
 {
+    public enum DeltaFootprintMapSource
+    {
+        BarDelta = 0,           // raw delta of each bar
+        EmaDelta = 1,           // EMA of the bar delta over "Period" bars
+        CumulativeChange = 2    // sum of the last "Period" bar deltas
+    }
+
     public enum DeltaFootprintValueType
     {
         Delta = 0,      // ask - bid
@@ -90,6 +97,8 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private SharpDX.Direct2D1.SolidColorBrush dxRow;
         private SharpDX.Direct2D1.Brush dxCandleUp, dxCandleDown, dxVaFill;
         private SharpDX.Color4 cPos, cNeg, cNeutral, cZoneBuy, cZoneSell;
+        private SharpDX.Color4 cMapBullWeak, cMapBullStrong, cMapBearWeak, cMapBearStrong;
+        private SharpDX.Direct2D1.SolidColorBrush dxCandleMap;
         private SharpDX.Direct2D1.SolidColorBrush dxZoneText;
         private SharpDX.DirectWrite.TextFormat dxZoneFormat, dxZoneFormatRight;
         private float zoneLabelH;
@@ -124,6 +133,17 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 // Parameters
                 DaysToCalculate = 1;
                 ShowQuickBar = true;
+
+                // Delta map candles
+                UseDeltaMapCandles = false;
+                MapSource = DeltaFootprintMapSource.EmaDelta;
+                MapPeriod = 5;
+                MapLookback = 30;
+                MapFullAtMultiple = 2.0;
+                MapBullWeak = MakeBrush("#FF214364");
+                MapBullStrong = MakeBrush("#FF54AAFF");
+                MapBearWeak = MakeBrush("#FF62231A");
+                MapBearStrong = MakeBrush("#FFFF5941");
                 TicksPerRow = 1;
 
                 // Profile
@@ -253,7 +273,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             {
                 if (HideChartCandles && ChartControl != null)
                     ChartControl.Dispatcher.InvokeAsync(HideNativeCandles);
-                if (ShowQuickBar && ChartControl != null && quickPanel == null)
+                if (ShowQuickBar && ChartControl != null && quickGroup == null)
                     ChartControl.Dispatcher.InvokeAsync(AddQuickBar);
             }
             else if (State == State.Terminated)
@@ -311,61 +331,34 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         // =====================================================================
         //  QUICK BAR: toggle buttons at the bottom right of the chart window (tab strip)
         // =====================================================================
+        // The bar itself is shared with the other giuli13 indicators (GiuliQuickBar.cs):
+        // this indicator adds its own group of switches to it.
         private NinjaTrader.Gui.Chart.Chart chartWindow;
-        private SWC.StackPanel quickPanel;
-        private SWC.Panel quickHost;        // grid that holds the tab control (null = placed in the top toolbar)
-        private bool quickInMenu;
+        private SWC.StackPanel quickGroup;
 
         private void AddQuickBar()
         {
             try
             {
-                if (quickPanel != null || ChartControl == null || State >= State.Terminated)
+                if (quickGroup != null || ChartControl == null || State >= State.Terminated)
                     return;
-                chartWindow = SW.Window.GetWindow(ChartControl.Parent) as NinjaTrader.Gui.Chart.Chart;
-                if (chartWindow == null)
+                NinjaTrader.Gui.Chart.Chart w;
+                quickGroup = GiuliQuickBar.AddGroup(ChartControl, out w);
+                chartWindow = w;
+                if (quickGroup == null)
                     return;
 
-                quickPanel = new SWC.StackPanel
-                {
-                    Orientation = SWC.Orientation.Horizontal,
-                    HorizontalAlignment = SW.HorizontalAlignment.Right,
-                    VerticalAlignment = SW.VerticalAlignment.Bottom,
-                    Margin = new SW.Thickness(0, 0, 4, 2)
-                };
-
-                // ---- buttons (add new ones here) ----
+                // ---- switches (add new ones here) ----
                 AddToggle("Volume Profile", "Volume profile on / off", ShowVolumeProfile, on => ShowVolumeProfile = on);
                 AddToggle("Values", "Numbers in the delta profile rows on / off", ShowValues, on => ShowValues = on);
                 AddToggle("POC", "POC border on the delta profile on / off", ShowPoc, on => ShowPoc = on);
+                AddToggle("VA Lines", "Value area high / low lines on / off", ShowValueArea, on => ShowValueArea = on);
                 AddToggle("VA Highlight", "Value area highlight on / off", HighlightValueArea, on => HighlightValueArea = on);
+                AddToggle("Delta Map", "Candles colored by delta dominance (on) or plain up / down colors (off)", UseDeltaMapCandles, on => UseDeltaMapCandles = on);
 
-                // place it over the right side of the tab strip (same grid cell as the tab control)
-                var tabs = chartWindow.MainTabControl;
-                quickHost = tabs != null ? tabs.Parent as SWC.Panel : null;
-                if (quickHost != null)
-                {
-                    if (quickHost is SWC.Grid)
-                    {
-                        SWC.Grid.SetRow(quickPanel, SWC.Grid.GetRow(tabs));
-                        SWC.Grid.SetColumn(quickPanel, SWC.Grid.GetColumn(tabs));
-                        SWC.Grid.SetRowSpan(quickPanel, SWC.Grid.GetRowSpan(tabs));
-                        SWC.Grid.SetColumnSpan(quickPanel, SWC.Grid.GetColumnSpan(tabs));
-                    }
-                    SWC.Panel.SetZIndex(quickPanel, 1000);
-                    quickHost.Children.Add(quickPanel);
-                }
-                else
-                {
-                    // fallback: top toolbar of the chart window
-                    quickPanel.VerticalAlignment = SW.VerticalAlignment.Center;
-                    chartWindow.MainMenu.Add(quickPanel);
-                    quickInMenu = true;
-                }
-
-                if (tabs != null)
-                    tabs.SelectionChanged += OnTabChanged;
-                UpdateQuickVisibility();
+                if (chartWindow.MainTabControl != null)
+                    chartWindow.MainTabControl.SelectionChanged += OnTabChanged;
+                GiuliQuickBar.UpdateVisibility(chartWindow, ChartControl, quickGroup);
             }
             catch (Exception e)
             {
@@ -373,92 +366,22 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             }
         }
 
-        // Radio-style switch: a ring that gets a green dot when on, the label on the right.
-        // Each one is independent (on / off), click on the ring or on the text.
         private void AddToggle(string text, string tip, bool state, Action<bool> apply)
         {
-            var ringBrush = MakeBrush("#FF606060");
-            var dotBrush = MakeBrush("#FF2EC85A");
-            var textBrush = MakeBrush("#FF202020");   // dark text (light window frame)
-
-            var ring = new SW.Shapes.Ellipse
+            GiuliQuickBar.AddSwitch(quickGroup, text, tip, state, on =>
             {
-                Width = 12,
-                Height = 12,
-                Stroke = ringBrush,
-                StrokeThickness = 1.2,
-                Fill = Brushes.Transparent
-            };
-            var dot = new SW.Shapes.Ellipse
-            {
-                Width = 6,
-                Height = 6,
-                Fill = dotBrush,
-                HorizontalAlignment = SW.HorizontalAlignment.Center,
-                VerticalAlignment = SW.VerticalAlignment.Center,
-                Visibility = state ? SW.Visibility.Visible : SW.Visibility.Hidden
-            };
-            var mark = new SWC.Grid { Width = 12, Height = 12, VerticalAlignment = SW.VerticalAlignment.Center };
-            mark.Children.Add(ring);
-            mark.Children.Add(dot);
-
-            var label = new SWC.TextBlock
-            {
-                Text = text,
-                Foreground = textBrush,
-                FontSize = 11,
-                Margin = new SW.Thickness(4, 0, 0, 0),
-                VerticalAlignment = SW.VerticalAlignment.Center
-            };
-
-            var item = new SWC.StackPanel
-            {
-                Orientation = SWC.Orientation.Horizontal,
-                Background = Brushes.Transparent,      // makes the whole item clickable
-                Margin = new SW.Thickness(10, 0, 2, 0),
-                Height = 20,
-                Cursor = SW.Input.Cursors.Hand,
-                ToolTip = tip
-            };
-            item.Children.Add(mark);
-            item.Children.Add(label);
-
-            bool on = state;
-            item.MouseLeftButtonUp += (s, e) =>
-            {
-                on = !on;
-                dot.Visibility = on ? SW.Visibility.Visible : SW.Visibility.Hidden;
                 apply(on);
                 ForceRefresh();
-                e.Handled = true;
-            };
-            item.MouseLeftButtonDown += (s, e) => e.Handled = true;   // the chart must not react to the click
-
-            // thin vertical separator between switches (not before the first one)
-            if (quickPanel.Children.Count > 0)
-                quickPanel.Children.Add(new SW.Shapes.Rectangle
-                {
-                    Width = 1,
-                    Height = 12,
-                    Fill = MakeBrush("#FFB0B0B0"),
-                    Margin = new SW.Thickness(10, 0, 0, 0),
-                    VerticalAlignment = SW.VerticalAlignment.Center
-                });
-
-            quickPanel.Children.Add(item);
+            });
         }
 
         private void RemoveQuickBar()
         {
             var cw = chartWindow;
-            var qp = quickPanel;
-            var host = quickHost;
-            bool inMenu = quickInMenu;
+            var g = quickGroup;
             chartWindow = null;
-            quickPanel = null;
-            quickHost = null;
-            quickInMenu = false;
-            if (cw == null || qp == null)
+            quickGroup = null;
+            if (cw == null || g == null)
                 return;
 
             cw.Dispatcher.InvokeAsync(() =>
@@ -467,43 +390,17 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                 {
                     if (cw.MainTabControl != null)
                         cw.MainTabControl.SelectionChanged -= OnTabChanged;
-                    if (host != null)
-                        host.Children.Remove(qp);
-                    else if (inMenu)
-                        cw.MainMenu.Remove(qp);
+                    GiuliQuickBar.RemoveGroup(cw, g);
                 }
                 catch { }
             });
         }
 
-        // the bar is shown only while the tab of this chart is selected
+        // the group is shown only while the tab of this chart is selected
         private void OnTabChanged(object sender, SWC.SelectionChangedEventArgs e)
         {
             if (chartWindow != null && e.Source == chartWindow.MainTabControl)
-                UpdateQuickVisibility();
-        }
-
-        private void UpdateQuickVisibility()
-        {
-            if (quickPanel == null || chartWindow == null)
-                return;
-            bool selected = true;
-            var tabs = chartWindow.MainTabControl;
-            if (tabs != null)
-            {
-                selected = false;
-                foreach (object item in tabs.Items)
-                {
-                    var tab = item as SWC.TabItem;
-                    var ct = tab != null ? tab.Content as NinjaTrader.Gui.Chart.ChartTab : null;
-                    if (ct != null && ct.ChartControl == ChartControl && tab == tabs.SelectedItem)
-                    {
-                        selected = true;
-                        break;
-                    }
-                }
-            }
-            quickPanel.Visibility = selected ? SW.Visibility.Visible : SW.Visibility.Collapsed;
+                GiuliQuickBar.UpdateVisibility(chartWindow, ChartControl, quickGroup);
         }
 
         // =====================================================================
@@ -777,6 +674,23 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             float vpFrac = VolumeProfileWidth / 100f;
             int tprV = Math.Max(1, VolumeProfileTicksPerRow);
 
+            // ---------- delta map candle colors (states up to the last bar) ----------
+            MapState lastMap = new MapState();
+            int lastBar = BarsArray[0].Count - 1;
+            if (UseDeltaMapCandles && lastBar >= 0)
+                lock (sync)
+                {
+                    // closed bars are cached once the indicator is realtime (during the historical load they are still filling)
+                    if (State != State.Realtime)
+                        mapCache.Clear();
+                    while (mapCache.Count < lastBar)
+                    {
+                        int k = mapCache.Count;
+                        mapCache.Add(ComputeMap(k, k > 0 ? mapCache[k - 1] : new MapState()));
+                    }
+                    lastMap = ComputeMap(lastBar, lastBar > 0 ? mapCache[lastBar - 1] : new MapState());
+                }
+
             // ---------- stacked imbalance extensions: from the bar that made the zone to the first touch ----------
             // drawn first, so every bar (candle, profiles) is painted over them
             if (ShowStackedImbalance && ExtendUntilTouch)
@@ -840,6 +754,18 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
                     double l = BarsArray[0].GetLow(i), c = BarsArray[0].GetClose(i);
                     bool up = c >= o;
                     var candleBrush = up ? dxCandleUp : dxCandleDown;
+                    if (UseDeltaMapCandles && i <= lastBar)
+                    {
+                        MapState ms = i < lastBar ? (i < mapCache.Count ? mapCache[i] : new MapState()) : lastMap;
+                        if (ms.Active)
+                        {
+                            // hue = sign of the dominance, shade = strength vs the previous bars (weak -> strong)
+                            float kk = (float)MapIntensity(i, ms.Value, lastMap);
+                            dxCandleMap.Color = ms.Bull ? Lerp(cMapBullWeak, cMapBullStrong, kk) : Lerp(cMapBearWeak, cMapBearStrong, kk);
+                            candleBrush = dxCandleMap;
+                        }
+                        // bars without tick data keep the up / down colors
+                    }
 
                     float yHigh = chartScale.GetYByValue(h), yLow = chartScale.GetYByValue(l);
                     float yOpen = chartScale.GetYByValue(o), yClose = chartScale.GetYByValue(c);
@@ -1302,6 +1228,76 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private double ImbRowLowPrice(int r) { int n = Math.Max(1, ImbalanceTicksPerRow); return (double)r * n * TickSize; }
         private double ImbRowHighPrice(int r) { int n = Math.Max(1, ImbalanceTicksPerRow); return ((double)r * n + n - 1) * TickSize; }
 
+        // ===== Delta map (same logic as the DeltaMap indicator) =====
+        private struct MapState
+        {
+            public double Value;    // dominance (smoothed delta)
+            public bool Bull;
+            public bool Active;     // bar has tick data
+        }
+        private readonly List<MapState> mapCache = new List<MapState>();   // closed bars (UI thread)
+
+        // call inside lock
+        private MapState ComputeMap(int i, MapState prev)
+        {
+            var st = new MapState();
+            Ladder lad = i < ladders.Count ? ladders[i] : null;
+            if (lad == null || lad.TotalAsk + lad.TotalBid <= 0)
+                return st;   // no tick data: not active
+            st.Active = true;
+            double delta = lad.TotalAsk - lad.TotalBid;
+
+            switch (MapSource)
+            {
+                case DeltaFootprintMapSource.EmaDelta:
+                    if (!prev.Active) st.Value = delta;   // seed
+                    else
+                    {
+                        double alpha = 2.0 / (MapPeriod + 1);
+                        st.Value = alpha * delta + (1 - alpha) * prev.Value;
+                    }
+                    break;
+                case DeltaFootprintMapSource.CumulativeChange:
+                    {
+                        double sum = delta;
+                        for (int j = Math.Max(0, i - MapPeriod + 1); j < i; j++)
+                        {
+                            Ladder p = j < ladders.Count ? ladders[j] : null;
+                            if (p != null) sum += p.TotalAsk - p.TotalBid;
+                        }
+                        st.Value = sum;
+                    }
+                    break;
+                default:
+                    st.Value = delta;
+                    break;
+            }
+
+            // hue: sign of the dominance; exactly 0 keeps the previous hue
+            if (st.Value > 0) st.Bull = true;
+            else if (st.Value < 0) st.Bull = false;
+            else st.Bull = prev.Active ? prev.Bull : delta >= 0;
+            return st;
+        }
+
+        // 0 = weak shade, 1 = strong shade: |dominance| vs the average |dominance| of the previous Lookback bars
+        private double MapIntensity(int i, double value, MapState lastMap)
+        {
+            double sum = 0;
+            int n = 0;
+            for (int j = Math.Max(0, i - MapLookback); j < i; j++)
+            {
+                MapState p = j < mapCache.Count ? mapCache[j] : lastMap;
+                if (!p.Active) continue;
+                sum += Math.Abs(p.Value);
+                n++;
+            }
+            if (n < 2) return 0.5;
+            double avg = sum / n;
+            if (avg <= 0) return value != 0 ? 1.0 : 0.0;
+            return Math.Min(1.0, Math.Abs(value) / (avg * MapFullAtMultiple));
+        }
+
         private static int FloorDiv(int a, int n)
         {
             return a >= 0 ? a / n : -((-a + n - 1) / n);
@@ -1359,6 +1355,11 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
             cNeutral = ToColor4(NeutralColor, Colors.Gray);
             cZoneBuy = ToColor4(BuyZoneColor, Colors.DodgerBlue);
             cZoneSell = ToColor4(SellZoneColor, Colors.Firebrick);
+            cMapBullWeak = ToColor4(MapBullWeak, Colors.SteelBlue);
+            cMapBullStrong = ToColor4(MapBullStrong, Colors.DodgerBlue);
+            cMapBearWeak = ToColor4(MapBearWeak, Colors.Maroon);
+            cMapBearStrong = ToColor4(MapBearStrong, Colors.OrangeRed);
+            dxCandleMap = new SharpDX.Direct2D1.SolidColorBrush(RenderTarget, new SharpDX.Color4(1f, 1f, 1f, 1f));
             dxZoneText = new SharpDX.Direct2D1.SolidColorBrush(RenderTarget, new SharpDX.Color4(1f, 1f, 1f, 1f));
             dxZoneFormat = new SimpleFont("Arial", ZoneLabelSize) { Bold = TextBold }.ToDirectWriteTextFormat();
             dxZoneFormat.TextAlignment = SharpDX.DirectWrite.TextAlignment.Leading;
@@ -1402,6 +1403,7 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         private void DisposeDx()
         {
             if (dxRow != null) { dxRow.Dispose(); dxRow = null; }
+            if (dxCandleMap != null) { dxCandleMap.Dispose(); dxCandleMap = null; }
             if (dxZoneText != null) { dxZoneText.Dispose(); dxZoneText = null; }
             if (dxZoneFormat != null) { dxZoneFormat.Dispose(); dxZoneFormat = null; }
             if (dxZoneFormatRight != null) { dxZoneFormatRight.Dispose(); dxZoneFormatRight = null; }
@@ -1640,6 +1642,74 @@ namespace NinjaTrader.NinjaScript.Indicators.giuli13
         {
             get { return Serialize.BrushToString(VolumeProfilePocColor); }
             set { VolumeProfilePocColor = Serialize.StringToBrush(value); }
+        }
+
+        // ===== Delta Map Candles =====
+        [Display(Name = "Use Delta Map Colors", Order = 0, GroupName = "Delta Map Candles",
+            Description = "On: the candle is colored by buyer / seller dominance (like the DeltaMap indicator). Off: candle up / down colors.")]
+        public bool UseDeltaMapCandles { get; set; }
+
+        [Display(Name = "Source", Order = 1, GroupName = "Delta Map Candles",
+            Description = "BarDelta = raw delta per bar. EmaDelta = EMA of the bar delta. CumulativeChange = sum of the last N bar deltas.")]
+        public DeltaFootprintMapSource MapSource { get; set; }
+
+        [Range(1, 500)]
+        [Display(Name = "Period", Order = 2, GroupName = "Delta Map Candles",
+            Description = "Smoothing bars (EmaDelta / CumulativeChange). Higher = longer color runs, lower = faster flips.")]
+        public int MapPeriod { get; set; }
+
+        [Range(2, 1000)]
+        [Display(Name = "Lookback (Intensity)", Order = 3, GroupName = "Delta Map Candles",
+            Description = "Previous bars used to judge how strong the current dominance is.")]
+        public int MapLookback { get; set; }
+
+        [Range(0.1, 20)]
+        [Display(Name = "Brightest At (x avg)", Order = 4, GroupName = "Delta Map Candles",
+            Description = "A candle reaches the strong shade when |dominance| >= this multiple of the average |dominance|. Lower = more bright candles.")]
+        public double MapFullAtMultiple { get; set; }
+
+        [XmlIgnore]
+        [Display(Name = "Bull Weak", Order = 5, GroupName = "Delta Map Candles")]
+        public Brush MapBullWeak { get; set; }
+
+        [Browsable(false)]
+        public string MapBullWeakSerialize
+        {
+            get { return Serialize.BrushToString(MapBullWeak); }
+            set { MapBullWeak = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Bull Strong", Order = 6, GroupName = "Delta Map Candles")]
+        public Brush MapBullStrong { get; set; }
+
+        [Browsable(false)]
+        public string MapBullStrongSerialize
+        {
+            get { return Serialize.BrushToString(MapBullStrong); }
+            set { MapBullStrong = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Bear Weak", Order = 7, GroupName = "Delta Map Candles")]
+        public Brush MapBearWeak { get; set; }
+
+        [Browsable(false)]
+        public string MapBearWeakSerialize
+        {
+            get { return Serialize.BrushToString(MapBearWeak); }
+            set { MapBearWeak = Serialize.StringToBrush(value); }
+        }
+
+        [XmlIgnore]
+        [Display(Name = "Bear Strong", Order = 8, GroupName = "Delta Map Candles")]
+        public Brush MapBearStrong { get; set; }
+
+        [Browsable(false)]
+        public string MapBearStrongSerialize
+        {
+            get { return Serialize.BrushToString(MapBearStrong); }
+            set { MapBearStrong = Serialize.StringToBrush(value); }
         }
 
         // ===== Stacked Imbalance =====
